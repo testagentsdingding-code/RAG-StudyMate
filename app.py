@@ -378,6 +378,8 @@ Create exactly {count} short-answer questions from the supplied document.
 Difficulty: {difficulty}.
 Test understanding rather than copying sentences.
 Do not use outside knowledge.
+Every question must be clear, answerable from the document, and have one defensible answer.
+If a question asks for one example, list 2-3 acceptable examples in reference_answer.
 
 For every question provide:
 - question
@@ -402,38 +404,67 @@ DOCUMENT:
     )
 
 
-def evaluate(q, answer):
+def fmt(x):
+    return f"{x:g}"
+
+
+def half(x):
+    """Clamp to 0..MAX_SCORE in half-mark steps (2.5, 3, 3.5 ...)."""
+    try:
+        return max(0.0, min(float(MAX_SCORE), round(float(x) * 2) / 2))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def evaluate(kb, q, answer):
+    evidence = "\n\n".join(
+        f"[Page {x['page']}]\n{x['text']}"
+        for x in retrieve(kb, f"{q['question']} {answer}", 3)
+    )
     result = llm_json(
-        f"""You are a strict but fair academic evaluator.
+        f"""You are a fair, experienced teacher marking a student's short answer out of {MAX_SCORE}.
 
 QUESTION:
 {q["question"]}
 
-REFERENCE ANSWER:
+REFERENCE ANSWER (a guide, not the only correct wording):
 {q["reference_answer"]}
+
+SOURCE TEXT FROM THE STUDY MATERIAL:
+{evidence}
 
 STUDENT ANSWER:
 {answer}
 
-Evaluate based only on the reference answer.
-Correct paraphrasing counts.
-Grammar should not reduce marks unless it changes meaning.
+Mark like a teacher:
+- Judge meaning, not wording. Paraphrases, synonyms, typos and spelling slips are fine.
+  Example: "N operator" where the student clearly means IN, and explains IN correctly, is correct.
+- If the question asks for one example ("name one", "give an example"), any correct example
+  earns full marks, even if it differs from the reference. Check it against the source text
+  and your own subject knowledge.
+- Do not penalise a correct answer that goes beyond the reference.
+- Give partial credit in half-mark steps (0.5).
+
+Marking scale:
+5       = fully correct
+4 - 4.5 = correct, with a tiny omission or imprecision
+3 - 3.5 = mostly correct, one key point missing or vague
+2 - 2.5 = partly correct, about half of the idea
+0.5 - 1.5 = relevant but mostly wrong, vague, or only a fragment
+0       = blank, off-topic, or completely wrong
 
 Return ONLY:
-{{
-  "criteria":[{{"point":"...", "met":true}}],
-  "feedback":"...",
-  "missing_points":["..."],
-  "ideal_answer":"..."
-}}""",
+{{"marks": 0, "feedback": "...", "missing_points": ["..."], "ideal_answer": "..."}}
+
+"feedback" is 1-3 friendly sentences to the student: what was right, what was missed.""",
         0,
-        1600,
+        1200,
     )
 
-    criteria = result.get("criteria", [])
-    met = sum(c.get("met") is True for c in criteria)
-    result["score"] = int(MAX_SCORE * met / len(criteria) + 0.5) if criteria else 0
+    result["score"] = half(result.get("marks", 0))
     result["topic"] = q.get("topic", "General")
+    result.setdefault("feedback", "")
+    result.setdefault("missing_points", [])
     return result
 
 
@@ -457,6 +488,7 @@ Create a useful study report. Identify:
 - prioritized revision plan
 
 Only identify weaknesses supported by the results.
+Stay consistent with the marks: a question scored 4 or more is a strength, scored 2 or less is a weakness.
 
 Return ONLY:
 {{
@@ -490,7 +522,7 @@ def send_report(email, report, results):
 
     per_question = "".join(
         f"""<h3>{esc(r["question"])}</h3>
-        <p><b>Score:</b> {r["score"]}/{MAX_SCORE}
+        <p><b>Score:</b> {fmt(r["score"])}/{MAX_SCORE}
         &nbsp; <b>Topic:</b> {esc(r["topic"])}</p>
         <p>{esc(r["feedback"])}</p>
         <b>Missing points:</b><ul>{items(r.get("missing_points", []))}</ul>
@@ -500,7 +532,7 @@ def send_report(email, report, results):
 
     body = f"""<html><body>
     <h1>StudyMate Quiz Report</h1>
-    <h2>Final Score: {report["total"]}/{report["maximum"]}</h2>
+    <h2>Final Score: {fmt(report["total"])}/{report["maximum"]}</h2>
     <h2>Overall Performance</h2><p>{esc(report["summary"])}</p>
     <h2>Strong Areas</h2><ul>{items(report["strengths"])}</ul>
     <h2>Needs Improvement</h2><ul>{items(report["weaknesses"])}</ul>
@@ -578,14 +610,14 @@ def quiz_turn(s, text):
             "ideal_answer": q["reference_answer"],
         }
     else:
-        result = evaluate(q, text)
+        result = evaluate(s["kb"], q, text)
 
     s["results"].append({"question": q["question"], "answer": text, **result})
     s["index"] += 1
 
     if s["index"] < len(s["quiz"]):
         return (
-            f"**Score: {result['score']}/{MAX_SCORE}**\n\n"
+            f"**Score: {fmt(result['score'])}/{MAX_SCORE}**\n\n"
             f"{result['feedback']}\n\n---\n\n{ask(s)}"
         )
 
@@ -603,7 +635,7 @@ def quiz_turn(s, text):
 
     return (
         "## Quiz complete\n\n"
-        f"### Score: {report['total']}/{report['maximum']} ({percentage}%)\n\n"
+        f"### Score: {fmt(report['total'])}/{report['maximum']} ({percentage}%)\n\n"
         f"**Strong areas:** {', '.join(report['strengths']) or 'None identified'}\n\n"
         f"**Needs improvement:** {', '.join(report['weaknesses']) or 'None identified'}"
         f"{email_status}"
@@ -699,6 +731,10 @@ SESSIONS = {}
 ROOT = Path(tempfile.gettempdir()) / "studymate"
 
 
+class Sid(BaseModel):
+    sid: str
+
+
 class Chat(BaseModel):
     sid: str
     text: str
@@ -723,9 +759,10 @@ def sess(sid):
     return SESSIONS[sid]
 
 
-def folder(sid):
+def folder(sid, make=True):
     d = ROOT / re.sub(r"[^\w-]", "", sid)[:40]
-    d.mkdir(parents=True, exist_ok=True)
+    if make:
+        d.mkdir(parents=True, exist_ok=True)
     return d
 
 
@@ -755,6 +792,12 @@ def run(sid, fn):
     return view(s, reply)
 
 
+def restore(sid):
+    """If the server forgot a chat but its PDFs are still on disk, index them again."""
+    if sid not in SESSIONS and any(folder(sid, False).glob("*.pdf")):
+        run(sid, lambda s: rebuild(sid, s))
+
+
 def rebuild(sid, old, added=()):
     """Re-index every PDF on this visitor's shelf."""
     paths = sorted(str(p) for p in folder(sid).glob("*.pdf"))
@@ -781,6 +824,7 @@ def health():
 
 @api.get("/api/state")
 def state(sid: str):
+    restore(sid)
     return view(sess(sid))
 
 
@@ -803,13 +847,22 @@ def remove(b: Remove):
     return run(b.sid, lambda s: rebuild(b.sid, s))
 
 
+@api.post("/api/delete")
+def delete(b: Sid):
+    SESSIONS.pop(b.sid, None)
+    shutil.rmtree(folder(b.sid, False), ignore_errors=True)
+    return {"ok": True}
+
+
 @api.post("/api/chat")
 def chat(b: Chat):
+    restore(b.sid)
     return run(b.sid, lambda s: bot_reply({"text": b.text}, s))
 
 
 @api.post("/api/quiz")
 def quiz(b: Quiz):
+    restore(b.sid)
     level = b.level if b.level in ("Easy", "Medium", "Hard") else "Medium"
 
     def go(s):

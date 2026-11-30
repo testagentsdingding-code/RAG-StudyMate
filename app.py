@@ -5,6 +5,7 @@ import html
 import shutil
 import logging
 import tempfile
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +13,7 @@ import requests
 import uvicorn
 from pypdf import PdfReader
 from groq import Groq
-from huggingface_hub import InferenceClient
+from fastembed import TextEmbedding
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import FileResponse
@@ -45,20 +46,16 @@ UNKNOWN_PHRASES = (
 # Safe clients
 # -----------------------------
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-HF_TOKEN = os.getenv("HF_TOKEN")
 RESEND_API_KEY = os.getenv("RESEND_API_KEY")
 REPORT_TO = os.getenv("REPORT_TO") or os.getenv("GMAIL_USER")
 
 client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
-hf_client = InferenceClient(token=HF_TOKEN) if HF_TOKEN else None
 
 
 def configuration_status():
     missing = []
     if not GROQ_API_KEY:
         missing.append("GROQ_API_KEY")
-    if not HF_TOKEN:
-        missing.append("HF_TOKEN")
     return missing
 
 
@@ -101,22 +98,26 @@ def llm_json(prompt, temperature=0, tokens=1200):
 # -----------------------------
 # Embeddings / retrieval
 # -----------------------------
+_embedder = None
+_embedder_lock = threading.Lock()
+
+
+def get_embedder():
+    """Local embedding model: no API key, no credits. Loaded once, on first use."""
+    global _embedder
+    with _embedder_lock:
+        if _embedder is None:
+            _embedder = TextEmbedding(model_name=EMBED_MODEL)
+    return _embedder
+
+
 def embed(texts):
-    if not hf_client:
-        raise RuntimeError("StudyMate is not configured: HF_TOKEN is missing.")
     if isinstance(texts, str):
         texts = [texts]
 
-    # Send big PDFs in small batches so one request never gets too large.
-    parts = []
-    for i in range(0, len(texts), 64):
-        batch = texts[i:i + 64]
-        out = np.asarray(
-            hf_client.feature_extraction(batch, model=EMBED_MODEL),
-            dtype=np.float32,
-        )
-        parts.append(out.reshape(len(batch), -1))
-    vectors = np.vstack(parts)
+    vectors = np.asarray(list(get_embedder().embed(texts)), dtype=np.float32)
+    if vectors.ndim == 1:
+        vectors = vectors.reshape(1, -1)
 
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
@@ -836,5 +837,6 @@ def quiz(b: Quiz):
 
 
 if __name__ == "__main__":
+    threading.Thread(target=get_embedder, daemon=True).start()  # warm up while booting
     port = int(os.environ.get("PORT", "7860"))
     uvicorn.run(api, host="0.0.0.0", port=port)

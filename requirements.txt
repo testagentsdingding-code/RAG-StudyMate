@@ -1,8 +1,9 @@
-huggingface_hub
+fastapi
+uvicorn
+python-multipart
 pypdf
-numpy
 groq
+huggingface_hub
 python-dotenv
-gradio
 requests
-
+numpy

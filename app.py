@@ -1,11 +1,12 @@
 import os
 import re
 import json
+import math
+from collections import Counter
 import html
 import shutil
 import logging
 import tempfile
-import threading
 from pathlib import Path
 
 import numpy as np
@@ -13,7 +14,6 @@ import requests
 import uvicorn
 from pypdf import PdfReader
 from groq import Groq
-from fastembed import TextEmbedding
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import FileResponse
@@ -25,7 +25,6 @@ load_dotenv()
 # Configuration
 # -----------------------------
 MODEL = os.getenv("MODEL", "openai/gpt-oss-20b")
-EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "900"))
 OVERLAP = int(os.getenv("OVERLAP", "150"))
 TOP_K = int(os.getenv("TOP_K", "6"))
@@ -96,40 +95,23 @@ def llm_json(prompt, temperature=0, tokens=1200):
 
 
 # -----------------------------
-# Embeddings / retrieval
+# Retrieval (keyword search, BM25: tiny memory, no model, no API)
 # -----------------------------
-_embedder = None
-_embedder_lock = threading.Lock()
-
-
-def get_embedder():
-    """Local embedding model: no API key, no credits. Loaded once, on first use."""
-    global _embedder
-    with _embedder_lock:
-        if _embedder is None:
-            _embedder = TextEmbedding(model_name=EMBED_MODEL)
-    return _embedder
-
-
-def embed(texts):
-    if isinstance(texts, str):
-        texts = [texts]
-
-    vectors = np.asarray(list(get_embedder().embed(texts)), dtype=np.float32)
-    if vectors.ndim == 1:
-        vectors = vectors.reshape(1, -1)
-
-    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-    norms[norms == 0] = 1.0
-    return vectors / norms
-
-
 def normalize_text(text):
     text = text or ""
     text = text.replace("\x00", " ")
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
+
+
+def tokens(text):
+    out = []
+    for w in re.findall(r"[a-z0-9]{2,}", text.lower()):
+        if len(w) > 4:
+            w = re.sub(r"(ing|ed|es|s)$", "", w)  # light stemming
+        out.append(w)
+    return out
 
 
 def chunk_page(text, page_number):
@@ -162,47 +144,49 @@ def build_kb(paths):
     if not chunks:
         return None
 
-    vectors = embed([c["text"] for c in chunks])
-
-    # Lightweight lexical index for hybrid retrieval.
+    df = Counter()
     for chunk in chunks:
-        chunk["terms"] = set(re.findall(r"\b[a-zA-Z0-9]{3,}\b", chunk["text"].lower()))
+        chunk["tf"] = Counter(tokens(chunk["text"]))
+        chunk["len"] = sum(chunk["tf"].values()) or 1
+        df.update(chunk["tf"].keys())
 
     return {
         "chunks": chunks,
-        "vectors": vectors,
+        "df": df,
+        "avgdl": sum(c["len"] for c in chunks) / len(chunks),
         "files": [Path(p).name for p in paths],
     }
 
 
-def lexical_score(query, chunk):
-    q_terms = set(re.findall(r"\b[a-zA-Z0-9]{3,}\b", query.lower()))
-    if not q_terms:
-        return 0.0
-    return len(q_terms & chunk["terms"]) / len(q_terms)
-
-
 def retrieve(kb, query, top_k=TOP_K):
-    q_vector = embed([query])[0]
-    semantic = kb["vectors"] @ q_vector
+    chunks, df, n = kb["chunks"], kb["df"], len(kb["chunks"])
+    q_terms = set(tokens(query))
+    k1, b = 1.5, 0.75
 
-    # Hybrid score: semantic retrieval + a small lexical signal.
-    lexical = np.array(
-        [lexical_score(query, c) for c in kb["chunks"]], dtype=np.float32
-    )
-    score = 0.82 * semantic + 0.18 * lexical
+    score = np.zeros(n, dtype=np.float32)
+    for term in q_terms:
+        if term not in df:
+            continue
+        idf = math.log(1 + (n - df[term] + 0.5) / (df[term] + 0.5))
+        for i, c in enumerate(chunks):
+            f = c["tf"].get(term, 0)
+            if f:
+                score[i] += idf * f * (k1 + 1) / (f + k1 * (1 - b + b * c["len"] / kb["avgdl"]))
+
+    if score.max() <= 0:  # nothing matched: spread across the document
+        ranked = np.linspace(0, n - 1, min(top_k, n), dtype=int)
+    else:
+        ranked = np.argsort(score)[::-1]
 
     # Diverse page-aware selection.
-    ranked = np.argsort(score)[::-1]
-    chosen = []
-    pages_seen = set()
-
+    chosen, pages_seen = [], set()
     for idx in ranked:
         idx = int(idx)
-        page = kb["chunks"][idx]["page"]
+        page = chunks[idx]["page"]
         if page not in pages_seen or len(chosen) < max(2, top_k // 2):
             chosen.append({
-                **kb["chunks"][idx],
+                "text": chunks[idx]["text"],
+                "page": page,
                 "score": float(score[idx]),
                 "chunk_index": idx,
             })
@@ -837,6 +821,5 @@ def quiz(b: Quiz):
 
 
 if __name__ == "__main__":
-    threading.Thread(target=get_embedder, daemon=True).start()  # warm up while booting
     port = int(os.environ.get("PORT", "7860"))
     uvicorn.run(api, host="0.0.0.0", port=port)

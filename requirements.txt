@@ -3,7 +3,6 @@ uvicorn
 python-multipart
 pypdf
 groq
-fastembed
 python-dotenv
 requests
 numpy
